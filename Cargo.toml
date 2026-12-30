@@ -1,0 +1,13 @@
+[package]
+name = "agent-db"
+version = "0.1.0"
+edition = "2024"
+description = "Fast, zero-config local database for AI agents (SQLite + FTS5 + sqlite-vec)"
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+sqlite-vec = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
