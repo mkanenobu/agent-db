@@ -1,4 +1,6 @@
+mod hook;
 mod mcp;
+mod ui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -34,6 +36,27 @@ struct Cli {
 enum Commands {
     /// Start an MCP (Model Context Protocol) server over stdio
     Mcp,
+
+    /// Start a local read-only web UI for browsing and searching stored data
+    Ui {
+        /// Bind host address
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
+        /// Bind port
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
+
+        /// Do not automatically open the URL in the default browser
+        #[arg(long)]
+        no_open: bool,
+    },
+
+    /// Handle lifecycle hook events (reads JSON on stdin, emits protojson on stdout)
+    Hook {
+        #[command(subcommand)]
+        event: HookAction,
+    },
 
     /// Show resolved database path and configuration
     Info,
@@ -79,6 +102,16 @@ enum Commands {
         #[command(subcommand)]
         action: StateAction,
     },
+}
+
+#[derive(Subcommand)]
+enum HookAction {
+    /// Inject project/recent memories and states at session startup
+    SessionStart,
+    /// Log user prompt once and inject relevant memories on invocationNum == 0
+    PreInvocation,
+    /// Ask for a memory checkpoint once after substantive work without DB writes
+    Stop,
 }
 
 #[derive(Subcommand)]
@@ -170,6 +203,23 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let output: Option<Value> = match cli.command {
         Commands::Mcp => {
             mcp::run_stdio(&mut db)?;
+            None
+        }
+        Commands::Ui {
+            host,
+            port,
+            no_open,
+        } => {
+            ui::run_ui(&db, &db_path, &host, port, !no_open)?;
+            None
+        }
+        Commands::Hook { event } => {
+            let ev = match event {
+                HookAction::SessionStart => hook::HookEvent::SessionStart,
+                HookAction::PreInvocation => hook::HookEvent::PreInvocation,
+                HookAction::Stop => hook::HookEvent::Stop,
+            };
+            hook::run_hook(&mut db, ev)?;
             None
         }
         Commands::Info => Some(json!({

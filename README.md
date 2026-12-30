@@ -221,6 +221,61 @@ printf '%s\n%s\n' \
 
 ---
 
+## Debug Web UI
+
+Start a local, read-only web UI for browsing and searching stored items, sessions/messages, and key-value state entries. By default, it automatically opens the URL in your OS default browser (`open` on macOS, `xdg-open` on Linux, `start` on Windows):
+
+```bash
+agent-db ui
+# Default URL: http://127.0.0.1:7878
+```
+
+Customize bind address, port, target database, or disable auto-opening:
+
+```bash
+agent-db --db /path/to/custom.db ui --host 127.0.0.1 --port 8080 --no-open
+```
+
+Features:
+- **Items & Search**: Instant Japanese/CJK-ready search (`FTS5 trigram` + short-query `LIKE` fallback), filter by `kind`, toggle archived/superseded items, inspect full content and JSON metadata, and click through `Supersedes` / `Superseded by` lineage links.
+- **Sessions & Messages**: Browse sessions and inspect chronological message feeds with role badges and collapsible metadata JSON.
+- **State (KV)**: Filter key-value entries by prefix and inspect formatted JSON values.
+
+Read-only JSON endpoints (`GET` only; non-`GET` requests return `405`):
+- `GET /` — Embedded single-file web UI (no external assets required)
+- `GET /api/info` — Resolved DB path, file size, embedding dimension, and counts
+- `GET /api/items?q=&kind=&include_inactive=&limit=&offset=` — Browse or search items
+- `GET /api/items/:id` — Item details including `has_embedding` and `supersedes` lineage
+- `GET /api/sessions?limit=` — List sessions
+- `GET /api/messages?session_id=&limit=` — Fetch chronological messages for a session
+- `GET /api/states?prefix=&limit=` — List key-value state entries
+
+---
+
+## Lifecycle Hooks (`hook`)
+
+Built-in fast hook handlers for agent lifecycle automation (reads camelCase JSON from `stdin` and emits strict protojson on `stdout`):
+
+```bash
+agent-db hook session-start   # Inject project-matching & recent memories + states
+agent-db hook pre-invocation  # On invocationNum == 0: dedup-log prompt & inject relevant memories
+agent-db hook stop            # Prompt a one-time memory checkpoint after substantive work with no DB write
+```
+
+Example Antigravity plugin `hooks.json`:
+
+```json
+{
+  "agent-db-memory": {
+    "SessionStart": [{ "type": "command", "command": "agent-db hook session-start", "timeout": 5 }],
+    "PreInvocation": [{ "type": "command", "command": "agent-db hook pre-invocation", "timeout": 5 }],
+    "Stop": [{ "type": "command", "command": "agent-db hook stop", "timeout": 5 }]
+  }
+}
+```
+
+---
+
 ## Using as a Rust Library
 
 See [examples/basic.rs](examples/basic.rs) for a complete working example.

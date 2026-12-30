@@ -101,6 +101,44 @@ pub struct StateEntry {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KindCount {
+    pub kind: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbStats {
+    pub active_items: i64,
+    pub archived_items: i64,
+    pub vec_items: i64,
+    pub messages: i64,
+    pub sessions: i64,
+    pub states: i64,
+    pub kinds: Vec<KindCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemSummary {
+    pub item: Item,
+    pub has_embedding: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemDetail {
+    pub item: Item,
+    pub has_embedding: bool,
+    pub supersedes: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DebugSearchHit {
+    pub item: Item,
+    pub has_embedding: bool,
+    pub score: f64,
+    pub fts_rank: Option<usize>,
+}
+
 pub struct AgentDb {
     conn: Connection,
     embedding_dim: usize,
@@ -367,6 +405,222 @@ impl AgentDb {
             )
             .optional()?;
         row.map(finish_item).transpose()
+    }
+
+    /// デバッグ UI 向けのアイテム詳細（ベクトル有無・前世代リンク付き）を取得
+    pub fn get_item_detail(&self, id: i64) -> Result<Option<ItemDetail>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT i.id, i.kind, i.source, i.content, i.meta_json, i.is_active, i.superseded_by, i.created_at, i.updated_at,
+                        EXISTS(SELECT 1 FROM items_vec v WHERE v.item_id = i.id)
+                 FROM items i WHERE i.id = ?1",
+                params![id],
+                |row| {
+                    let raw = parse_item_row(row)?;
+                    let has_vec: i64 = row.get(9)?;
+                    Ok((raw, has_vec != 0))
+                },
+            )
+            .optional()?;
+
+        let Some((raw, has_embedding)) = row else {
+            return Ok(None);
+        };
+        let item = finish_item(raw)?;
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM items WHERE superseded_by = ?1 ORDER BY id ASC")?;
+        let rows = stmt.query_map(params![id], |row| row.get::<_, i64>(0))?;
+        let mut supersedes = Vec::new();
+        for r in rows {
+            supersedes.push(r?);
+        }
+
+        Ok(Some(ItemDetail {
+            item,
+            has_embedding,
+            supersedes,
+        }))
+    }
+
+    /// DB 全体の統計情報（件数・kind 内訳）を取得
+    pub fn stats(&self) -> Result<DbStats> {
+        let active_items: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM items WHERE is_active = 1", [], |r| {
+                    r.get(0)
+                })?;
+        let archived_items: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM items WHERE is_active = 0", [], |r| {
+                    r.get(0)
+                })?;
+        let vec_items: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM items_vec", [], |r| r.get(0))?;
+        let messages: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        let sessions: i64 =
+            self.conn
+                .query_row("SELECT COUNT(DISTINCT session_id) FROM messages", [], |r| {
+                    r.get(0)
+                })?;
+        let states: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM state", [], |r| r.get(0))?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT kind, COUNT(*) AS cnt
+             FROM items
+             WHERE is_active = 1
+             GROUP BY kind
+             ORDER BY cnt DESC, kind ASC",
+        )?;
+        let kind_rows = stmt.query_map([], |row| {
+            Ok(KindCount {
+                kind: row.get(0)?,
+                count: row.get(1)?,
+            })
+        })?;
+        let mut kinds = Vec::new();
+        for r in kind_rows {
+            kinds.push(r?);
+        }
+
+        Ok(DbStats {
+            active_items,
+            archived_items,
+            vec_items,
+            messages,
+            sessions,
+            states,
+            kinds,
+        })
+    }
+
+    /// デバッグ UI 向けのアイテム一覧を取得（更新日時の新しい順）
+    pub fn list_items(
+        &self,
+        kind: Option<&str>,
+        include_inactive: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ItemSummary>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT i.id, i.kind, i.source, i.content, i.meta_json, i.is_active, i.superseded_by, i.created_at, i.updated_at,
+                    EXISTS(SELECT 1 FROM items_vec v WHERE v.item_id = i.id)
+             FROM items i
+             WHERE (?1 OR i.is_active = 1)
+               AND (?2 IS NULL OR i.kind = ?2)
+             ORDER BY i.updated_at DESC, i.id DESC
+             LIMIT ?3 OFFSET ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![include_inactive, kind, limit as i64, offset as i64],
+            |row| {
+                let raw = parse_item_row(row)?;
+                let has_vec: i64 = row.get(9)?;
+                Ok((raw, has_vec != 0))
+            },
+        )?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (raw, has_embedding) = row?;
+            out.push(ItemSummary {
+                item: finish_item(raw)?,
+                has_embedding,
+            });
+        }
+        Ok(out)
+    }
+
+    /// デバッグ UI 向けの全文検索（非アクティブ項目も含めることが可能）
+    pub fn search_items_debug(
+        &self,
+        query: &str,
+        kind: Option<&str>,
+        include_inactive: bool,
+        limit: usize,
+    ) -> Result<Vec<DebugSearchHit>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        const RRF_K: f64 = 60.0;
+        let raw_items: Vec<(RawItemRow, bool)> = if trimmed.chars().count() < 3 {
+            let escaped = escape_like(trimmed);
+            let pattern = format!("%{escaped}%");
+            let mut stmt = self.conn.prepare(
+                "SELECT i.id, i.kind, i.source, i.content, i.meta_json, i.is_active, i.superseded_by, i.created_at, i.updated_at,
+                        EXISTS(SELECT 1 FROM items_vec v WHERE v.item_id = i.id)
+                 FROM items i
+                 WHERE (?1 OR i.is_active = 1)
+                   AND (?2 IS NULL OR i.kind = ?2)
+                   AND i.content LIKE ?3 ESCAPE '\\'
+                 ORDER BY i.updated_at DESC, i.id DESC
+                 LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![include_inactive, kind, pattern, limit as i64],
+                |row| {
+                    let raw = parse_item_row(row)?;
+                    let has_vec: i64 = row.get(9)?;
+                    Ok((raw, has_vec != 0))
+                },
+            )?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row?);
+            }
+            collected
+        } else {
+            let fts_query = format!("\"{}\"", trimmed.replace('"', "\"\""));
+            let mut stmt = self.conn.prepare(
+                "SELECT i.id, i.kind, i.source, i.content, i.meta_json, i.is_active, i.superseded_by, i.created_at, i.updated_at,
+                        EXISTS(SELECT 1 FROM items_vec v WHERE v.item_id = i.id)
+                 FROM items_fts f
+                 JOIN items i ON i.id = f.rowid
+                 WHERE items_fts MATCH ?1
+                   AND (?2 OR i.is_active = 1)
+                   AND (?3 IS NULL OR i.kind = ?3)
+                 ORDER BY bm25(items_fts) ASC
+                 LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![fts_query, include_inactive, kind, limit as i64],
+                |row| {
+                    let raw = parse_item_row(row)?;
+                    let has_vec: i64 = row.get(9)?;
+                    Ok((raw, has_vec != 0))
+                },
+            )?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row?);
+            }
+            collected
+        };
+
+        let mut out = Vec::with_capacity(raw_items.len());
+        for (idx, (raw, has_embedding)) in raw_items.into_iter().enumerate() {
+            let rank = idx + 1;
+            out.push(DebugSearchHit {
+                item: finish_item(raw)?,
+                has_embedding,
+                score: 1.0 / (RRF_K + rank as f64),
+                fts_rank: Some(rank),
+            });
+        }
+        Ok(out)
     }
 
     /// FTS5（日本語 trigram）全文検索。2文字以下の短いクエリは自動で LIKE にフォールバック。
@@ -844,6 +1098,76 @@ mod tests {
         drop(db);
 
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        Ok(())
+    }
+
+    #[test]
+    fn debug_stats_list_search_and_lineage_work() -> Result<()> {
+        let mut db = AgentDb::open_in_memory(4)?;
+
+        db.append_message("s-1", "user", "こんにちは", &json!({}))?;
+        db.set_state("flag", &json!({"on": true}))?;
+
+        let id1 = db.add_item(
+            "memory",
+            Some("s-1"),
+            "旧バージョンの設計方針",
+            &json!({"v": 1}),
+            Some(&[1.0, 0.0, 0.0, 0.0]),
+        )?;
+        let id2 = db.supersede_item(
+            id1,
+            "memory",
+            Some("s-1"),
+            "新バージョンの設計方針（SQLite）",
+            &json!({"v": 2}),
+            Some(&[0.9, 0.1, 0.0, 0.0]),
+        )?;
+        let id3 = db.add_item("note", None, "テキストのみのメモ", &json!({}), None)?;
+        db.archive_item(id3)?;
+
+        let stats = db.stats()?;
+        assert_eq!(stats.active_items, 1);
+        assert_eq!(stats.archived_items, 2);
+        assert_eq!(stats.vec_items, 1);
+        assert_eq!(stats.messages, 1);
+        assert_eq!(stats.sessions, 1);
+        assert_eq!(stats.states, 1);
+        assert_eq!(stats.kinds.len(), 1);
+        assert_eq!(stats.kinds[0].kind, "memory");
+        assert_eq!(stats.kinds[0].count, 1);
+
+        let active_only = db.list_items(None, false, 20, 0)?;
+        assert_eq!(active_only.len(), 1);
+        assert_eq!(active_only[0].item.id, id2);
+        assert!(active_only[0].has_embedding);
+
+        let all_items = db.list_items(None, true, 20, 0)?;
+        assert_eq!(all_items.len(), 3);
+        let note = all_items.iter().find(|i| i.item.id == id3).unwrap();
+        assert!(!note.has_embedding);
+
+        let hits_active = db.search_items_debug("設計方針", None, false, 10)?;
+        assert_eq!(hits_active.len(), 1);
+        assert_eq!(hits_active[0].item.id, id2);
+
+        let hits_all = db.search_items_debug("設計方針", None, true, 10)?;
+        assert_eq!(hits_all.len(), 2);
+
+        let hits_short = db.search_items_debug("メモ", None, true, 10)?;
+        assert_eq!(hits_short.len(), 1);
+        assert_eq!(hits_short[0].item.id, id3);
+
+        let detail = db.get_item_detail(id2)?.unwrap();
+        assert!(detail.has_embedding);
+        assert_eq!(detail.supersedes, vec![id1]);
+        assert_eq!(detail.item.superseded_by, None);
+
+        let old_detail = db.get_item_detail(id1)?.unwrap();
+        assert!(!old_detail.has_embedding);
+        assert_eq!(old_detail.item.superseded_by, Some(id2));
+        assert!(old_detail.supersedes.is_empty());
+
         Ok(())
     }
 }
